@@ -24,7 +24,8 @@ Railwayには `TEACHER_PASSWORD`、`GMAIL_RELAY_URL`、`GMAIL_RELAY_TOKEN` を�
 
 実際の学生名簿・顔写真・出席DBはこのリポジトリに含めません。
 既存のRailway Volumeに登録済みの学生情報を使えます。
-新規環境では教師画面から学生を登録するか、`students.example.csv`を参考にローカル専用の`students.csv`を用意してください。
+教師画面の「学生管理」から [登録用Excelサンプル](students_sample.xlsx) をダウンロードできます。サンプルの架空学生2名を削除して実際の名簿に書き換え、.xlsx形式でアップロードしてください。学籍番号・氏名・クラスは必須で、顔写真ファイル名は省略できます。既定の「このExcelを現在の在籍名簿として扱う」を選んだまま取り込むと、ファイルにない既存学生は非表示になります。
+新規環境では `students.example.csv` を参考にローカル専用の `students.csv` を用意する方法もあります。
 Volumeに学生情報がない状態で配置すると、学生は未登録となります。
 
 ## ローカル起動
