@@ -10,7 +10,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 import qrcode
 import qrcode.image.svg
-from gmail_report import start_reporter
+from gmail_report import start_reporter, get_settings as get_report_settings, save_settings as save_report_settings
 import chat_bridge
 
 APP_DIR=Path(__file__).resolve().parent
@@ -371,7 +371,7 @@ button,.btn{border:0;border-radius:10px;padding:12px 17px;font-size:16px;font-we
 .actions{display:flex;gap:8px;flex-wrap:wrap}.pill{display:inline-block;padding:7px 12px;border-radius:99px;font-weight:800}.open{background:#dcfce7;color:#166534}.closed{background:#fee2e2;color:#991b1b}
 .stats{display:flex;gap:28px;flex-wrap:wrap}.count{font-size:28px;font-weight:800}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}.classcard{border:1px solid #dde4eb;border-radius:14px;padding:16px;background:white}.student{display:flex;gap:12px;align-items:center;border:1px solid #dde4eb;border-radius:13px;padding:10px}.present{background:#f2fff5;border-color:#91cca0}
 .photo{width:66px;height:66px;border-radius:11px;object-fit:cover;background:#eef2f6}.name{font-weight:800}.sid{font-size:13px;color:#677487}.time{font-size:13px;color:#166534;margin-top:4px}.center{max-width:560px;margin:45px auto}.notice{padding:13px;border-radius:10px;background:#fff7d6;border:1px solid #ead58a}.ok{background:#eaf8ef;border-color:#9dd3ae}.error{background:#fff0f0;border-color:#e8a8a8}
-input{width:100%;padding:13px;border:1px solid #cbd5e1;border-radius:10px;font-size:16px}.row{margin:13px 0}.studentbtn{width:100%;font-size:22px;padding:18px}.board{min-height:100vh;display:grid;place-items:center;text-align:center;background:white;padding:22px}.qr{width:min(74vw,620px);height:auto;background:white;padding:10px}
+input,textarea{width:100%;padding:13px;border:1px solid #cbd5e1;border-radius:10px;font-size:16px}textarea{font-family:inherit;max-width:540px}.row{margin:13px 0}.studentbtn{width:100%;font-size:22px;padding:18px}.board{min-height:100vh;display:grid;place-items:center;text-align:center;background:white;padding:22px}.qr{width:min(74vw,620px);height:auto;background:white;padding:10px}
 table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #e4e8ed;text-align:left;padding:9px;vertical-align:middle}th{background:#f7f9fb}.mini{width:42px;height:42px;border-radius:8px;object-fit:cover;background:#eef2f6}.flash{margin-bottom:16px}
 .periodnav{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.periodtab{padding:10px 14px;border-radius:10px;background:#e7edf4;text-decoration:none;color:#17202a;font-weight:800}.periodtab.active{background:#1769aa;color:#fff}.statusgrid{display:grid;grid-template-columns:60px minmax(150px,1fr) 110px 120px minmax(160px,1fr) 75px;gap:7px;align-items:center}.statusrow{padding:10px 0;border-bottom:1px solid #e4e8ed}.statusrow .photo{width:54px;height:54px}.status-select,.time-input,.reason-input{padding:9px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;width:100%}.savebtn{padding:9px 12px;font-size:14px}.periodbox{border:1px solid #dfe4ea;border-radius:12px;padding:12px;background:#fafbfd}.periodmeta{display:flex;gap:14px;flex-wrap:wrap;align-items:end}.timebox{width:145px}.unstarted{background:#eef2f6;color:#59636e}.status-出席{background:#f2fff5}.status-欠席{background:#fff1f1}.status-遅刻{background:#fff8e5}.status-早退{background:#fff2e8}.status-公欠{background:#eef5ff}.status-出席停止{background:#f4efff}
 .summarybar{display:flex;gap:28px;flex-wrap:wrap;align-items:center}.summaryitem .count{line-height:1.05}.attendance-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(245px,1fr));gap:10px}.attendance-card{display:flex;gap:11px;align-items:center;border:2px solid #e1e6eb;border-radius:13px;padding:10px;min-height:88px;background:#fff}.attendance-card.pending{background:#fff5f5;border-color:#efb3b3}.attendance-card.arrived{background:#f1fbf4;border-color:#9dd3ae}.attendance-card .photo{flex:0 0 auto}.attendance-card .student-info{min-width:0;flex:1}.attendance-card .name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.attendance-card .manualbtn{padding:7px 9px;font-size:12px;white-space:nowrap}.classsection h2{margin:0}.classsummary{font-size:14px;font-weight:700;margin-top:4px}.absent-text{color:#b42318}.arrived-text{color:#166534}.searchbox{max-width:360px}.qr-print{text-align:center;max-width:760px;margin:20px auto;background:#fff}.qr-print .qr{width:110mm;max-width:90vw}.success-photo{width:150px;height:150px;border-radius:20px;object-fit:cover;background:#eef2f6}.success-card{text-align:center}.success-card .student{justify-content:center;border:0}.no-print{display:block}
@@ -394,7 +394,7 @@ def teacher_login(message=''):
 def dashboard():
     body=f"""<div class='wrap'>
     <div class='card top'><div><div class='big'>本日の登校状況</div><div class='muted'>{html.escape(today_text())}　全学生をクラスごとに表示します。</div></div>
-    <div class='actions'><a class='btn primary' target='_blank' href='/teacher/daily-qr'>本日のQRを印刷</a><a class='btn primary' href='/teacher/barcode'>学生証バーコード受付</a><a class='btn secondary' href='/admin/students'>学生管理</a><a class='btn secondary' href='/teacher/logout'>ログアウト</a></div></div>
+    <div class='actions'><a class='btn primary' target='_blank' href='/teacher/daily-qr'>本日のQRを印刷</a><a class='btn primary' href='/teacher/barcode'>学生証バーコード受付</a><a class='btn secondary' href='/admin/students'>学生管理</a><a class='btn secondary' href='/admin/reports'>メール設定</a><a class='btn secondary' href='/teacher/logout'>ログアウト</a></div></div>
     <div class='card'><div class='top'><div class='summarybar'><div class='summaryitem'><div class='muted'>在籍</div><div id='allCount' class='count'>0</div></div><div class='summaryitem'><div class='muted'>登校済み</div><div id='presentCount' class='count arrived-text'>0</div></div><div class='summaryitem'><div class='muted'>未登校・欠席</div><div id='absentCount' class='count absent-text'>0</div></div></div><input id='studentSearch' class='searchbox' placeholder='氏名・学籍番号を検索'></div><div id='lastUpdate' class='small' style='margin-top:10px'></div></div>
     <div id='classGroups'><div class='card'>読み込み中…</div></div></div>"""
     js="""<script>
@@ -539,6 +539,18 @@ def attend_page(slug,student,message=''):
 def done_page(slug,student,reg,already,ses):
     cl=class_info(slug); cn=cl['class_name'] if cl else slug; text='すでに出席登録済みです' if already else '出席を登録しました'
     return page('登録完了',f"""<div class='center card'><div class='big'>✓ {html.escape(text)}</div><div class='muted' style='margin-top:6px'>{html.escape(cn)} {html.escape(ses['label'])}</div><div class='student present' style='margin:20px 0'>{photo_html(student['photo'])}<div><div class='name'>{html.escape(student['name'])}</div><div class='sid'>{html.escape(student['student_id'])}</div><div class='time'>{html.escape(reg)}</div></div></div></div>""")
+
+def admin_reports(message='',kind='ok',times=None,recipients=None):
+    if times is None or recipients is None:
+        with db() as c: times,recipients=get_report_settings(c)
+    times_text=html.escape('\n'.join(times))
+    recipients_text=html.escape('\n'.join(recipients))
+    return page('登校状況メール設定',f"""<div class='wrap'>
+    <div class='card top'><div><div class='big'>登校状況メール設定</div><div class='muted'>日本時間の平日に送信します</div></div><a class='btn secondary' href='/teacher'>登校一覧へ</a></div>
+    {msgbox(message,kind)}<div class='card'><form method='post' action='/admin/reports'>
+    <div class='row'><label for='times'>確認時刻（1行に1つ、早い順）</label><textarea id='times' name='times' rows='5' required placeholder='09:00&#10;10:00'>{times_text}</textarea><p class='small'>1回目は全体の登校状況、2回目以降は1回目に未登校だった学生の状況を報告します。最大12回。</p></div>
+    <div class='row'><label for='recipients'>送信先メールアドレス（1行に1件）</label><textarea id='recipients' name='recipients' rows='5' required placeholder='teacher@example.com'>{recipients_text}</textarea><p class='small'>追加・削除後に保存してください。最大30件。未設定の場合はGoogle側の従来のREPORT_TOが使われます。</p></div>
+    <button class='primary' type='submit'>設定を保存</button></form></div></div>""")
 
 def admin_students(message='',kind='ok'):
     with db() as c: rows=c.execute('SELECT * FROM students WHERE active=1 ORDER BY class_name,student_id').fetchall()
@@ -1046,6 +1058,9 @@ class Handler(BaseHTTPRequestHandler):
         if p=='/admin/students':
             if not self.require_teacher():return
             return self.send_html(admin_students())
+        if p=='/admin/reports':
+            if not self.require_teacher():return
+            return self.send_html(admin_reports('設定を保存しました。' if qs.get('saved')==['1'] else ''))
         if p.startswith('/board/'):
             if not self.require_teacher():return
             return self.send_html(board_page(urllib.parse.unquote(p[len('/board/'):])) )
@@ -1196,6 +1211,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not fn.lower().endswith(('.xlsx','.csv')):raise ValueError('Excel (.xlsx) または CSV を選択してください。')
                 n=import_students(data,fn,fields.get('replace')=='1');return self.send_html(admin_students(f'{n}名の名簿を取り込みました。'))
             except Exception as e:return self.send_html(admin_students(str(e),'error'),400)
+        if p=='/admin/reports':
+            if not self.teacher_ok():return self.redirect('/teacher')
+            fields=self.form()
+            times=[v.strip() for v in fields.get('times','').splitlines() if v.strip()]
+            recipients=[v.strip() for v in fields.get('recipients','').splitlines() if v.strip()]
+            try:
+                with db() as c:save_report_settings(c,times,recipients)
+            except ValueError as e:return self.send_html(admin_reports(str(e),'error',times,recipients),400)
+            return self.redirect('/admin/reports?saved=1')
         if p=='/admin/upload-photos':
             if not self.teacher_ok():return self.redirect('/teacher')
             try:

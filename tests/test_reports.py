@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from contextlib import closing
 
-from gmail_report import DeliveryError, JST, Reporter
+from gmail_report import DeliveryError, JST, Reporter, save_settings
 
 
 class ReportsTest(unittest.TestCase):
@@ -18,6 +18,7 @@ class ReportsTest(unittest.TestCase):
             db.executescript('''
                 CREATE TABLE students(student_id TEXT PRIMARY KEY,name TEXT,class_name TEXT,active INTEGER);
                 CREATE TABLE daily_attendance(attendance_date TEXT,student_id TEXT,arrived_at TEXT);
+                CREATE TABLE app_settings(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT);
                 INSERT INTO students VALUES('a','学生A','クラスA',1),('b','学生B','クラスA',1),
                     ('c','学生C','クラスB',1),('d','無効','クラスB',0);
             ''')
@@ -86,6 +87,45 @@ class ReportsTest(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.tick('10:05:00')
         self.assertIn('学生B：10時時点でも未登校', self.sent[0])
+
+    def test_multiple_configured_times_and_recipients(self):
+        with closing(self.connect()) as db, db:
+            save_settings(db, ['08:45', '09:15', '10:30', '11:00'],
+                          ['one@example.com', 'two@example.com'])
+        configs = []
+        self.reporter.sender = lambda config, body: (configs.append(config), self.sent.append(body))
+        self.arrive('a', '08:30:00')
+        self.tick('08:45:00')
+        self.arrive('b', '09:00:00')
+        self.tick('09:15:00')
+        self.arrive('c', '10:00:00')
+        self.tick('10:30:00')
+        self.tick('11:00:00')
+        self.assertEqual(len(self.sent), 4)
+        self.assertIn('学生B：登校済み（09:00:00）', self.sent[1])
+        self.assertIn('学生C：登校済み（10:00:00）', self.sent[2])
+        self.assertIn('11:00時点', self.sent[3])
+        self.assertEqual(configs[0][2], ['one@example.com', 'two@example.com'])
+        self.tick('11:02:00')
+        self.assertEqual(len(self.sent), 4)
+
+    def test_invalid_settings_and_snapshot_of_recipients(self):
+        with closing(self.connect()) as db, db:
+            for times, recipients in [(['10:00','09:00'], ['a@example.com']),
+                                      (['09:00','09:00'], ['a@example.com']),
+                                      (['09:00'], ['bad address'])]:
+                with self.assertRaises(ValueError):
+                    save_settings(db, times, recipients)
+            save_settings(db, ['09:00'], ['first@example.com'])
+        self.arrive('a', '08:59:00')
+        self.reporter.sender = lambda config, body: (_ for _ in ()).throw(DeliveryError('temporary'))
+        self.tick('09:00:00')
+        with closing(self.connect()) as db, db:
+            save_settings(db, ['09:00'], ['second@example.com'])
+        configs=[]
+        self.reporter.sender = lambda config, body: configs.append(config)
+        self.tick('09:05:00')
+        self.assertEqual(configs[0][2], ['first@example.com'])
 
 
 if __name__ == '__main__':
