@@ -160,7 +160,7 @@ class Reporter:
 
     def tick(self, now=None):
         now = (now or datetime.now(JST)).astimezone(JST)
-        if now.weekday() >= 5:
+        if now.weekday() >= 5 or (callable(self.url) and not self.url()):
             return
         with self.connect() as conn:
             times, _ = get_settings(conn)
@@ -216,7 +216,8 @@ class Reporter:
             content = json.loads(job['messages'])[0]
             recipients = json.loads(job['recipients'])
         try:
-            self.sender((*self.url, recipients) if self.url else (None, None, recipients), content)
+            relay=self.url() if callable(self.url) else self.url
+            self.sender((*relay, recipients) if relay else (None, None, recipients), content)
         except DeliveryError as error:
             with self.connect() as conn:
                 conn.execute('''UPDATE gmail_report_runs SET state=?,lease_until=0,retry_at=?,updated_at=?
@@ -231,20 +232,22 @@ class Reporter:
         print(f'[Gmail] {date} {when}: sent', flush=True)
 
 
-def start_reporter(connect):
-    endpoint = os.environ.get('GMAIL_RELAY_URL', '').strip()
-    token = os.environ.get('GMAIL_RELAY_TOKEN', '').strip()
-    if not endpoint or not token:
+def start_reporter(connect, config=None, sender=send_message):
+    relay = config() if callable(config) else config
+    if relay is None:
+        relay = (os.environ.get('GMAIL_RELAY_URL', '').strip(), os.environ.get('GMAIL_RELAY_TOKEN', '').strip())
+    endpoint, token = relay or ('','')
+    if (not endpoint or not token) and not callable(config):
         print('[Gmail] Disabled: set GMAIL_RELAY_URL and GMAIL_RELAY_TOKEN', flush=True)
         return
     try:
-        endpoint_url(endpoint)
-        if len(token) < 32:
+        if endpoint:endpoint_url(endpoint)
+        if token and len(token) < 32:
             raise ValueError('Token too short')
     except ValueError:
         print('[Gmail] Disabled: invalid relay URL or token', flush=True)
         return
-    reporter = Reporter(connect, (endpoint, token))
+    reporter = Reporter(connect, config if callable(config) else (endpoint, token), sender=sender)
 
     def run():
         while True:

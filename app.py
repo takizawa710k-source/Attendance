@@ -10,8 +10,10 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 import qrcode
 import qrcode.image.svg
+from contextvars import ContextVar
 from gmail_report import start_reporter, get_settings as get_report_settings, save_settings as save_report_settings
 import chat_bridge
+import schools
 
 APP_DIR=Path(__file__).resolve().parent
 IS_RAILWAY=bool(os.environ.get('RAILWAY_ENVIRONMENT') or os.environ.get('RAILWAY_PROJECT_ID'))
@@ -26,6 +28,25 @@ TEACHER_PASSWORD=os.environ.get('TEACHER_PASSWORD','').strip()
 JST=timezone(timedelta(hours=9), name='JST')
 MAX_UPLOAD=60*1024*1024
 SECRET=b''
+CURRENT_SCHOOL=ContextVar('current_school',default='default')
+SCHOOL_ADMIN_PASSWORD=os.environ.get('SCHOOL_ADMIN_PASSWORD','').strip()
+REPORTERS=set()
+
+def school_code(): return CURRENT_SCHOOL.get()
+def school_dir(): return schools.school_dir(DATA_DIR,school_code())
+def school_name(): return (schools.get(DATA_DIR,school_code()) or {}).get('name','学校')
+def school_secret(): return SECRET if school_code()=='default' else (school_dir()/'secret.key').read_bytes()
+def teacher_password_ok(value):
+    school=schools.get(DATA_DIR,school_code()) or {}
+    return schools.check_password(value,school['password_hash']) if school.get('password_hash') else bool(school_code()=='default' and TEACHER_PASSWORD and hmac.compare_digest(value,TEACHER_PASSWORD))
+def teacher_password_available():
+    school=schools.get(DATA_DIR,school_code()) or {}
+    return bool(school.get('password_hash') or (school_code()=='default' and TEACHER_PASSWORD))
+def teacher_session_value():
+    school=schools.get(DATA_DIR,school_code()) or {}
+    if not school.get('password_hash') and school_code()=='default':return 'teacher'
+    return 'teacher:'+hashlib.sha256(school.get('password_hash','').encode()).hexdigest()[:16]
+def photos_dir(): return school_dir()/'photos'
 
 def now_text(): return datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S')
 def today_text(): return datetime.now(JST).strftime('%Y-%m-%d')
@@ -49,12 +70,12 @@ def class_slug(name:str)->str:
     return safe
 
 def db():
-    c=sqlite3.connect(DB_PATH,timeout=10); c.row_factory=sqlite3.Row
+    c=sqlite3.connect(school_dir()/'attendance.db',timeout=10); c.row_factory=sqlite3.Row
     c.execute('PRAGMA foreign_keys=ON'); c.execute('PRAGMA journal_mode=WAL')
     return c
 
 def init_db():
-    DATA_DIR.mkdir(parents=True,exist_ok=True); PHOTOS_DIR.mkdir(parents=True,exist_ok=True)
+    school_dir().mkdir(parents=True,exist_ok=True); photos_dir().mkdir(parents=True,exist_ok=True)
     with db() as c:
         c.executescript('''
         CREATE TABLE IF NOT EXISTS students(
@@ -102,7 +123,7 @@ def init_db():
         if 'updated_at' not in cols: c.execute("ALTER TABLE students ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
         for r in c.execute("SELECT student_id,class_name FROM students WHERE class_slug='' OR class_slug IS NULL").fetchall():
             c.execute('UPDATE students SET class_slug=? WHERE student_id=?',(class_slug(r['class_name']),r['student_id']))
-        if c.execute('SELECT count(*) FROM students').fetchone()[0]==0 and (APP_DIR/'students.csv').exists():
+        if school_code()=='default' and c.execute('SELECT count(*) FROM students').fetchone()[0]==0 and (APP_DIR/'students.csv').exists():
             with (APP_DIR/'students.csv').open(encoding='utf-8-sig',newline='') as f:
                 for r in csv.DictReader(f):
                     sid=r.get('student_id','').strip(); name=r.get('name','').strip(); cn=r.get('class','').strip(); photo=r.get('photo','').strip()
@@ -112,25 +133,60 @@ def init_db():
         for r in c.execute('SELECT DISTINCT class_slug FROM students WHERE active=1').fetchall():
             for n in range(1,5):
                 c.execute('INSERT OR IGNORE INTO period_defaults(class_slug,period_no,start_time,end_time) VALUES(?,?,?,?)',(r['class_slug'],n,'',''))
-    if SEED_PHOTOS_DIR.exists():
+    if school_code()=='default' and SEED_PHOTOS_DIR.exists():
         for fp in SEED_PHOTOS_DIR.iterdir():
             if fp.is_file() and fp.suffix.lower() in {'.jpg','.jpeg','.png','.webp'}:
-                dest=PHOTOS_DIR/fp.name
+                dest=photos_dir()/fp.name
                 if not dest.exists():
                     try: dest.write_bytes(fp.read_bytes())
                     except OSError: pass
 
 def load_secret():
     DATA_DIR.mkdir(parents=True,exist_ok=True)
-    if not SECRET_PATH.exists(): SECRET_PATH.write_bytes(secrets.token_bytes(32))
-    return SECRET_PATH.read_bytes()
+    fp=DATA_DIR/'secret.key'
+    try:
+        with fp.open('xb') as out:out.write(secrets.token_bytes(32))
+    except FileExistsError:pass
+    return fp.read_bytes()
+
+def load_tenant_secret():
+    fp=school_dir()/'secret.key'
+    fp.parent.mkdir(parents=True,exist_ok=True)
+    try:
+        with fp.open('xb') as out:out.write(secrets.token_bytes(32))
+    except FileExistsError:pass
+    return fp.read_bytes()
+
+def start_school_reporter(code):
+    if code in REPORTERS:return
+    REPORTERS.add(code)
+    def connect():
+        c=sqlite3.connect(schools.school_dir(DATA_DIR,code)/'attendance.db',timeout=10)
+        c.row_factory=sqlite3.Row;c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA journal_mode=WAL')
+        return c
+    def config():
+        school=schools.get(DATA_DIR,code)
+        if code!='default':
+            with connect() as conn:
+                _,recipients=get_report_settings(conn)
+            if not recipients:return None
+        endpoint=school['relay_url'] or os.environ.get('GMAIL_RELAY_URL','').strip()
+        token=school['relay_token'] or os.environ.get('GMAIL_RELAY_TOKEN','').strip()
+        return (endpoint,token) if endpoint and token else None
+    def sender(relay,content):
+        from gmail_report import send_message
+        return send_message(relay,'【'+schools.get(DATA_DIR,code)['name']+'】'+content)
+    try:start_reporter(connect,config=config,sender=sender)
+    except Exception:
+        REPORTERS.discard(code)
+        raise
 
 def sign(v):
     p=base64.urlsafe_b64encode(v.encode()).decode().rstrip('=')
-    return p+'.'+hmac.new(SECRET,p.encode(),hashlib.sha256).hexdigest()
+    return p+'.'+hmac.new(school_secret(),p.encode(),hashlib.sha256).hexdigest()
 def verify(t):
     if not t or '.' not in t:return None
-    p,s=t.rsplit('.',1); e=hmac.new(SECRET,p.encode(),hashlib.sha256).hexdigest()
+    p,s=t.rsplit('.',1); e=hmac.new(school_secret(),p.encode(),hashlib.sha256).hexdigest()
     if not hmac.compare_digest(s,e):return None
     try:return base64.urlsafe_b64decode(p+'='*(-len(p)%4)).decode()
     except Exception:return None
@@ -302,7 +358,7 @@ def record_qr(slug,student_id):
 def daily_qr_token(date_text=None,refresh=False,now=None):
     # Explicit date is retained for compatibility with pre-upgrade printed codes.
     if date_text:
-        digest=hmac.new(SECRET,('daily-arrival:'+date_text).encode(),hashlib.sha256).digest()[:5]
+        digest=hmac.new(school_secret(),('daily-arrival:'+date_text).encode(),hashlib.sha256).digest()[:5]
         return base64.urlsafe_b64encode(digest).decode().rstrip('=')
     now=now or datetime.now(JST)
     with db() as c:
@@ -319,7 +375,7 @@ def daily_qr_token(date_text=None,refresh=False,now=None):
 def dated_daily_qr_token(date_text):
     if not isinstance(date_text,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',date_text) or not parse_date_text(date_text):
         raise ValueError('日付を正しく指定してください。')
-    digest=hmac.new(SECRET,('dated-daily-arrival:'+date_text).encode(),hashlib.sha256).digest()[:18]
+    digest=hmac.new(school_secret(),('dated-daily-arrival:'+date_text).encode(),hashlib.sha256).digest()[:18]
     return 'D'+date_text.replace('-','')+'_'+base64.urlsafe_b64encode(digest).decode().rstrip('=')
 
 def valid_daily_qr_token(token):
@@ -380,11 +436,14 @@ table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #e4e8ed;
 @media(max-width:760px){.statusgrid{grid-template-columns:60px 1fr}.statusgrid>*:nth-child(n+3){grid-column:2}.timebox{width:130px}}
 @media(max-width:620px){.wrap{padding:13px}.big{font-size:27px}.card{padding:15px}.photo{width:58px;height:58px}table{font-size:13px}.hide-sm{display:none}}
 '''
-def page(title,body,script=''):return f"<!doctype html><html lang='ja'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{html.escape(title)}</title><style>{CSS}</style></head><body>{body}{script}</body></html>"
+def page(title,body,script=''):
+    name=html.escape(school_name()); logo=f"<img src='/school-logo' alt='' style='max-height:44px;max-width:140px;vertical-align:middle;margin-right:12px'>" if (school_dir()/'logo.png').exists() else ''
+    brand=f"<div style='padding:10px 18px;background:#fff;border-bottom:1px solid #ddd'>{logo}<strong>{name}</strong></div>"
+    return f"<!doctype html><html lang='ja'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{html.escape(title)} | {name}</title><style>{CSS}</style></head><body>{brand}{body}{script}</body></html>"
 def msgbox(text,kind='ok'):return f"<div class='notice {kind} flash'>{html.escape(text)}</div>" if text else ''
 def photo_version(photo):
     if not photo:return '0'
-    try:return str((PHOTOS_DIR/Path(photo).name).stat().st_mtime_ns)
+    try:return str((photos_dir()/Path(photo).name).stat().st_mtime_ns)
     except OSError:return '0'
 def photo_html(photo,cls='photo'):
     return f"<img class='{cls}' src='/photo/{urllib.parse.quote(photo)}?v={photo_version(photo)}'>" if photo else f"<div class='{cls}'></div>"
@@ -393,9 +452,10 @@ def teacher_login(message=''):
     return page('教師ログイン',f"""<div class='center card'><div class='big'>教師ログイン</div><p class='muted'>クラウド版の管理画面です。</p>{msgbox(message,'error') if message else ''}<form method='post' action='/teacher/login'><div class='row'><label>パスワード</label><input autofocus type='password' name='password' required></div><button class='primary' type='submit'>ログイン</button></form></div>""")
 
 def dashboard():
+    school_link="<a class='btn secondary' href='/admin/schools'>学校管理</a>" if school_code()=='default' and SCHOOL_ADMIN_PASSWORD else ''
     body=f"""<div class='wrap'>
     <div class='card top'><div><div class='big'>本日の登校状況</div><div class='muted'>{html.escape(today_text())}　全学生をクラスごとに表示します。</div></div>
-    <div class='actions'><a class='btn primary' target='_blank' href='/teacher/daily-qr'>本日のQRを印刷</a><a class='btn primary' href='/teacher/barcode'>学生証バーコード受付</a><a class='btn secondary' href='/admin/students'>学生管理</a><a class='btn secondary' href='/admin/reports'>メール設定</a><a class='btn secondary' href='/teacher/logout'>ログアウト</a></div></div>
+    <div class='actions'><a class='btn primary' target='_blank' href='/teacher/daily-qr'>本日のQRを印刷</a><a class='btn primary' href='/teacher/barcode'>学生証バーコード受付</a><a class='btn secondary' href='/admin/students'>学生管理</a><a class='btn secondary' href='/admin/reports'>メール設定</a><a class='btn secondary' href='/admin/school'>学校設定</a>{school_link}<a class='btn secondary' href='/teacher/logout'>ログアウト</a></div></div>
     <div class='card'><div class='top'><div class='summarybar'><div class='summaryitem'><div class='muted'>在籍</div><div id='allCount' class='count'>0</div></div><div class='summaryitem'><div class='muted'>登校済み</div><div id='presentCount' class='count arrived-text'>0</div></div><div class='summaryitem'><div class='muted'>未登校・欠席</div><div id='absentCount' class='count absent-text'>0</div></div></div><input id='studentSearch' class='searchbox' placeholder='氏名・学籍番号を検索'></div><div id='lastUpdate' class='small' style='margin-top:10px'></div></div>
     <div id='classGroups'><div class='card'>読み込み中…</div></div></div>"""
     js="""<script>
@@ -553,6 +613,28 @@ def admin_reports(message='',kind='ok',times=None,recipients=None):
     <div class='row'><label for='recipients'>送信先メールアドレス（1行に1件）</label><textarea id='recipients' name='recipients' rows='5' required placeholder='teacher@example.com'>{recipients_text}</textarea><p class='small'>追加・削除後に保存してください。最大30件。未設定の場合はGoogle側の従来のREPORT_TOが使われます。</p></div>
     <button class='primary' type='submit'>設定を保存</button></form></div></div>""")
 
+def school_settings_page(message='',kind='ok'):
+    s=schools.get(DATA_DIR,school_code())
+    relay=s['relay_url'] or os.environ.get('GMAIL_RELAY_URL','')
+    return page('学校設定',f"""<div class='wrap'><div class='card top'><div class='big'>学校設定</div><a class='btn secondary' href='/teacher'>登校一覧へ</a></div>{msgbox(message,kind)}
+    <div class='card'><form method='post' action='/admin/school' enctype='multipart/form-data'>
+    <div class='row'><label>学校名</label><input name='name' maxlength='100' value='{html.escape(s['name'],quote=True)}' required></div>
+    <div class='row'><label>学校ロゴ（PNG・JPEG・WEBP、2 MBまで）</label><input type='file' name='logo' accept='image/png,image/jpeg,image/webp'></div>
+    <div class='row'><label>新しい教職員パスワード（変更する場合のみ・12文字以上）</label><input type='password' name='password' autocomplete='new-password' minlength='12'></div>
+    <div class='row'><label>メール中継URL（Google Apps Script）</label><input name='relay_url' value='{html.escape(relay,quote=True)}' placeholder='https://script.google.com/macros/s/.../exec'></div>
+    <div class='row'><label>メール中継トークン（変更する場合のみ）</label><input type='password' name='relay_token' autocomplete='new-password'><p class='small'>既存のトークンは表示しません。未入力なら維持します。</p></div>
+    <input type='hidden' name='csrf' value='{sign('school-settings')}'><button class='primary'>保存</button></form><p class='small'>送信先と確認時刻は<a href='/admin/reports'>メール設定</a>から学校ごとに設定できます。</p></div></div>""")
+
+def schools_page(message='',kind='ok'):
+    rows=''.join(f"<tr><td>{html.escape(s['name'])}</td><td>{html.escape(s['code'])}</td><td><a href='{('/teacher' if s['code']=='default' else '/s/'+s['code']+'/teacher')}'>管理画面</a></td></tr>" for s in schools.all_schools(DATA_DIR))
+    return page('学校管理',f"""<div class='wrap'><div class='card top'><div class='big'>学校管理</div><a class='btn secondary' href='/admin/schools/logout'>ログアウト</a></div>{msgbox(message,kind)}
+    <div class='card'><table><thead><tr><th>学校名</th><th>学校コード</th><th>画面</th></tr></thead><tbody>{rows}</tbody></table></div>
+    <div class='card'><h2>学校を追加</h2><form method='post' action='/admin/schools/create'>
+    <div class='row'><label>学校名</label><input name='name' maxlength='100' required></div>
+    <div class='row'><label>学校コード（URLに使用、変更不可）</label><input name='code' pattern='[a-z][a-z0-9-]{{1,30}}' placeholder='new-school' required></div>
+    <div class='row'><label>教職員パスワード（12文字以上）</label><input type='password' name='password' minlength='12' required></div>
+    <input type='hidden' name='csrf' value='{sign('create-school')}'><button class='primary'>学校を追加</button></form></div></div>""")
+
 def admin_students(message='',kind='ok'):
     with db() as c: rows=c.execute('SELECT * FROM students WHERE active=1 ORDER BY class_name,student_id').fetchall()
     trs=[f"<tr><td>{photo_html(s['photo'],'mini')}</td><td>{html.escape(s['student_id'])}</td><td>{html.escape(s['name'])}</td><td>{html.escape(s['class_name'])}</td><td class='hide-sm'>{html.escape(s['photo'])}</td></tr>" for s in rows]
@@ -654,7 +736,7 @@ def import_photos(data):
             if not name or Path(name).suffix.lower() not in {'.jpg','.jpeg','.png','.webp'}:continue
             raw=z.read(info)
             if len(raw)>8*1024*1024:continue
-            (PHOTOS_DIR/name).write_bytes(raw);count+=1
+            (photos_dir()/name).write_bytes(raw);count+=1
     return count
 
 def xml_escape(v):return html.escape(str(v),quote=False)
@@ -975,23 +1057,37 @@ class Handler(BaseHTTPRequestHandler):
     def request_base_url(self):
         host=(self.headers.get('X-Forwarded-Host') or self.headers.get('Host') or '').split(',')[0].strip();proto=(self.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip()
         if not proto:proto='https' if IS_RAILWAY else 'http'
-        return f'{proto}://{host}' if host else base_url()
+        return (f'{proto}://{host}' if host else base_url()) + self.prefix()
+    def prefix(self): return '/s/'+self.school if getattr(self,'school','default')!='default' else ''
+    def select_school(self):
+        self.school='default';CURRENT_SCHOOL.set('default')
+        path=urllib.parse.urlsplit(self.path)
+        if path.path.startswith('/s/'):
+            bits=path.path.split('/',3)
+            if len(bits)<3 or not schools.CODE.fullmatch(bits[2]) or bits[2]=='default' or not schools.get(DATA_DIR,bits[2]):
+                self.send_html('学校が見つかりません。',404);return False
+            self.school=bits[2];CURRENT_SCHOOL.set(self.school)
+            self.path=urllib.parse.urlunsplit(('', '', '/'+bits[3] if len(bits)>3 else '/',path.query,''))
+        return True
     def is_https(self):return self.request_base_url().startswith('https://')
-    def cookie(self,name,value,max_age):return f'{name}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Lax'+('; Secure' if self.is_https() else '')
+    def cookie(self,name,value,max_age):return f'{name}={value}; Max-Age={max_age}; Path={self.prefix() or "/"}; HttpOnly; SameSite=Lax'+('; Secure' if self.is_https() else '')
     def teacher_ok(self):
-        if not IS_RAILWAY and not TEACHER_PASSWORD:return True
-        return bool(TEACHER_PASSWORD and verify(self.ck().get('teacher_session'))=='teacher')
+        if school_code()=='default' and not IS_RAILWAY and not teacher_password_available():return True
+        return bool(teacher_password_available() and verify(self.ck().get('teacher_session'))==teacher_session_value())
+    def admin_ok(self): return bool(SCHOOL_ADMIN_PASSWORD and verify(self.ck().get('school_admin_session'))=='schools')
     def student(self):
         sid=verify(self.ck().get('student_session'))
         if not sid:return None
         with db() as c:return c.execute('SELECT * FROM students WHERE student_id=? AND active=1',(sid,)).fetchone()
     def send_html(self,x,status=200,headers=()):
+        if self.prefix():x=re.sub(r'''(["'])/(?!/)''',lambda m:m.group(1)+self.prefix()+'/',x)
         b=x.encode();self.send_response(status);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','no-store')
         for k,v in headers:self.send_header(k,v)
         self.end_headers();self.wfile.write(b)
     def send_json(self,x,status=200):
         b=json.dumps(x,ensure_ascii=False).encode();self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b)
     def redirect(self,loc,headers=()):
+        if self.prefix() and loc.startswith('/') and not loc.startswith('//'):loc=self.prefix()+loc
         self.send_response(303);self.send_header('Location',loc)
         for k,v in headers:self.send_header(k,v)
         self.end_headers()
@@ -1013,15 +1109,26 @@ class Handler(BaseHTTPRequestHandler):
         if self.teacher_ok():return True
         self.redirect('/teacher');return False
     def send_photo(self,name):
-        safe=Path(name).name;fp=PHOTOS_DIR/safe
+        safe=Path(name).name;fp=photos_dir()/safe
         if safe!=name or not fp.is_file():return self.send_html('not found',404)
         st=self.student()
         if not self.teacher_ok() and (not st or st['photo']!=safe):return self.send_html('forbidden',403)
         b=fp.read_bytes();self.send_response(200);self.send_header('Content-Type',mimetypes.guess_type(safe)[0] or 'application/octet-stream');self.send_header('Content-Length',str(len(b)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b)
     def do_GET(self):
+        if not self.select_school():return
         u=urllib.parse.urlparse(self.path);p=u.path;qs=urllib.parse.parse_qs(u.query)
+        if p=='/school-logo':
+            fp=school_dir()/'logo.png'
+            if not fp.is_file():return self.send_html('not found',404)
+            body=fp.read_bytes();self.send_response(200);self.send_header('Content-Type','image/png');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body);return
+        if p=='/admin/schools/login' and not self.prefix():
+            return self.send_html(page('学校管理ログイン',"<div class='center card'><h2>学校管理ログイン</h2><form method='post' action='/admin/schools/login'><input type='password' name='password' required><button class='primary'>ログイン</button></form></div>"))
+        if p=='/admin/schools/logout' and not self.prefix():return self.redirect('/admin/schools/login',[('Set-Cookie',self.cookie('school_admin_session','',0))])
+        if p=='/admin/schools' and not self.prefix():
+            if not self.admin_ok():return self.redirect('/admin/schools/login')
+            return self.send_html(schools_page('学校を追加しました。' if qs.get('created')==['1'] else ''))
         if p=='/':return self.redirect('/teacher')
-        if p=='/teacher':return self.send_html(dashboard() if self.teacher_ok() else teacher_login('' if TEACHER_PASSWORD else '教師パスワードが未設定です。'))
+        if p=='/teacher':return self.send_html(dashboard() if self.teacher_ok() else teacher_login('' if teacher_password_available() else '教師パスワードが未設定です。'))
         if p=='/teacher/logout':return self.redirect('/teacher',[('Set-Cookie',self.cookie('teacher_session','',0))])
         if p=='/teacher/barcode':
             if not self.require_teacher():return
@@ -1060,6 +1167,9 @@ class Handler(BaseHTTPRequestHandler):
         if p=='/admin/students':
             if not self.require_teacher():return
             return self.send_html(admin_students())
+        if p=='/admin/school':
+            if not self.require_teacher():return
+            return self.send_html(school_settings_page('保存しました。' if qs.get('saved')==['1'] else ''))
         if p=='/admin/students/sample.xlsx':
             if not self.require_teacher():return
             body=SAMPLE_XLSX_PATH.read_bytes()
@@ -1134,13 +1244,57 @@ class Handler(BaseHTTPRequestHandler):
         if p=='/health':return self.send_html('ok')
         return self.send_html('not found',404)
     def do_POST(self):
+        if not self.select_school():return
         p=urllib.parse.urlparse(self.path).path
-        if p=='/api/chat-bridge':return chat_bridge.handle(self,globals())
+        if p=='/admin/schools/login' and not self.prefix():
+            password=self.form().get('password','')
+            if not SCHOOL_ADMIN_PASSWORD or not hmac.compare_digest(password,SCHOOL_ADMIN_PASSWORD):return self.send_html(page('学校管理ログイン',msgbox('パスワードが違います。','error')),401)
+            return self.redirect('/admin/schools',[('Set-Cookie',self.cookie('school_admin_session',sign('schools'),86400))])
+        if p=='/admin/schools/create' and not self.prefix():
+            if not self.admin_ok():return self.redirect('/admin/schools/login')
+            fields=self.form()
+            if verify(fields.get('csrf'))!='create-school':return self.send_html('invalid request',403)
+            try:
+                code=fields.get('code','').strip();schools.create(DATA_DIR,code,fields.get('name',''),fields.get('password',''))
+                token=CURRENT_SCHOOL.set(code)
+                try:
+                    init_db();load_tenant_secret();start_school_reporter(code)
+                finally:CURRENT_SCHOOL.reset(token)
+            except ValueError as e:return self.send_html(schools_page(str(e),'error'),400)
+            return self.redirect('/admin/schools?created=1')
+        if p=='/admin/school':
+            if not self.require_teacher():return
+            try:
+                fields,files=self.multipart();name=fields.get('name','');pw=fields.get('password','')
+                if verify(fields.get('csrf'))!='school-settings':return self.send_html('invalid request',403)
+                relay=fields.get('relay_url','').strip();token=fields.get('relay_token','').strip()
+                if relay:from gmail_report import endpoint_url;endpoint_url(relay)
+                if token and len(token)<32:raise ValueError('メール中継トークンは32文字以上にしてください。')
+                if not name.strip() or len(name.strip())>100:raise ValueError('学校名を100文字以内で入力してください。')
+                if pw and len(pw)<12:raise ValueError('パスワードは12文字以上にしてください。')
+                logo=files.get('logo')
+                if logo:
+                    filename,raw=logo
+                    if len(raw)>2*1024*1024:raise ValueError('ロゴは2 MB以下にしてください。')
+                    from PIL import Image
+                    im=Image.open(io.BytesIO(raw));im.verify()
+                    im=Image.open(io.BytesIO(raw))
+                    if im.format not in ('PNG','JPEG','WEBP') or im.width*im.height>4_000_000:raise ValueError('PNG・JPEG・WEBPのロゴを選択してください。')
+                    im.thumbnail((800,800));out=io.BytesIO();im.convert('RGBA').save(out,format='PNG')
+                schools.update(DATA_DIR,school_code(),name,pw or None,relay,token or None)
+                if logo:(school_dir()/'logo.png').write_bytes(out.getvalue())
+                start_school_reporter(school_code())
+            except (ValueError,OSError,ImportError) as e:return self.send_html(school_settings_page(str(e),'error'),400)
+            headers=[('Set-Cookie',self.cookie('teacher_session',sign(teacher_session_value()),15552000))] if pw else []
+            return self.redirect('/admin/school?saved=1',headers)
+        if p=='/api/chat-bridge':
+            if self.prefix():return self.send_json({'error':'この学校ではチャット連携が未設定です。'},403)
+            return chat_bridge.handle(self,globals())
         if p=='/teacher/login':
             pw=str(self.form().get('password',''))
-            if not TEACHER_PASSWORD:return self.send_html(teacher_login('Railway Variables に TEACHER_PASSWORD を設定してください。'),503)
-            if not hmac.compare_digest(pw,TEACHER_PASSWORD):return self.send_html(teacher_login('パスワードが違います。'),401)
-            return self.redirect('/teacher',[('Set-Cookie',self.cookie('teacher_session',sign('teacher'),15552000))])
+            if not teacher_password_available():return self.send_html(teacher_login('教職員パスワードが未設定です。'),503)
+            if not teacher_password_ok(pw):return self.send_html(teacher_login('パスワードが違います。'),401)
+            return self.redirect('/teacher',[('Set-Cookie',self.cookie('teacher_session',sign(teacher_session_value()),15552000))])
         if p=='/teacher/ringual/set-last':
             if not self.teacher_ok():return self.redirect('/teacher')
             d=str(self.form().get('last_date','')).strip();dd=parse_date_text(d)
@@ -1242,8 +1396,16 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     global SECRET
-    init_db();SECRET=load_secret();print('='*60);print('QR Attendance v19 Daily + Barcode + Gmail');print(f'Listening on 0.0.0.0:{PORT}');print(f'Data directory: {DATA_DIR}')
-    start_reporter(db)
+    schools.registry(DATA_DIR).close()
+    init_db();SECRET=load_secret()
+    for school in schools.all_schools(DATA_DIR):
+        code=school['code']
+        token=CURRENT_SCHOOL.set(code)
+        try:
+            if code!='default':init_db();load_tenant_secret()
+            start_school_reporter(code)
+        finally:CURRENT_SCHOOL.reset(token)
+    print('='*60);print('QR Attendance v19 Daily + Barcode + Gmail');print(f'Listening on 0.0.0.0:{PORT}');print(f'Data directory: {DATA_DIR}')
     if IS_RAILWAY:
         print('Railway cloud mode')
         if not TEACHER_PASSWORD:print('WARNING: TEACHER_PASSWORD is not set. Teacher page is locked.')
