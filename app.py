@@ -20,6 +20,7 @@ PHOTOS_DIR=DATA_DIR/'photos'
 SEED_PHOTOS_DIR=APP_DIR/'photos'
 DB_PATH=DATA_DIR/'attendance.db'
 SECRET_PATH=DATA_DIR/'secret.key'
+SAMPLE_XLSX_PATH=APP_DIR/'students_sample.xlsx'
 PORT=int(os.environ.get('PORT') or 8765)
 TEACHER_PASSWORD=os.environ.get('TEACHER_PASSWORD','').strip()
 JST=timezone(timedelta(hours=9), name='JST')
@@ -555,7 +556,7 @@ def admin_reports(message='',kind='ok',times=None,recipients=None):
 def admin_students(message='',kind='ok'):
     with db() as c: rows=c.execute('SELECT * FROM students WHERE active=1 ORDER BY class_name,student_id').fetchall()
     trs=[f"<tr><td>{photo_html(s['photo'],'mini')}</td><td>{html.escape(s['student_id'])}</td><td>{html.escape(s['name'])}</td><td>{html.escape(s['class_name'])}</td><td class='hide-sm'>{html.escape(s['photo'])}</td></tr>" for s in rows]
-    return page('学生管理',f"""<div class='wrap'><div class='card top'><div><div class='big'>学生管理</div><div class='muted'>名簿と顔写真はここから更新できます</div></div><a class='btn secondary' href='/teacher'>登校一覧へ</a></div>{msgbox(message,kind)}<div class='grid'><div class='card'><h2>① 名簿Excelをアップロード</h2><p class='small'>.xlsx または .csv。同じ学籍番号は更新します。</p><form method='post' action='/admin/upload-students' enctype='multipart/form-data'><div class='row'><input type='file' name='file' accept='.xlsx,.csv' required></div><label><input style='width:auto' type='checkbox' name='replace' value='1' checked> このExcelを現在の在籍名簿として扱う（ファイルにない学生は非表示）</label><div class='row'><button class='primary' type='submit'>名簿を取り込む</button></div></form></div><div class='card'><h2>② 顔写真ZIPをアップロード</h2><p class='small'>JPG / PNG / WEBP。写真ファイル名を名簿と合わせます。</p><form method='post' action='/admin/upload-photos' enctype='multipart/form-data'><div class='row'><input type='file' name='file' accept='.zip' required></div><button class='primary' type='submit'>写真ZIPを取り込む</button></form></div></div><div class='card'><h2>在籍学生 {len(rows)}名</h2><div style='overflow:auto'><table><thead><tr><th>写真</th><th>学籍番号</th><th>氏名</th><th>クラス</th><th class='hide-sm'>写真ファイル</th></tr></thead><tbody>{''.join(trs)}</tbody></table></div></div></div>""")
+    return page('学生管理',f"""<div class='wrap'><div class='card top'><div><div class='big'>学生管理</div><div class='muted'>名簿と顔写真はここから更新できます</div></div><a class='btn secondary' href='/teacher'>登校一覧へ</a></div>{msgbox(message,kind)}<div class='grid'><div class='card'><h2>① 名簿Excelをアップロード</h2><p class='small'>.xlsx または .csv。同じ学籍番号は更新します。</p><p><a class='btn secondary' href='/admin/students/sample.xlsx'>登録用Excelサンプルをダウンロード</a></p><p class='small'>列：学籍番号・氏名・クラス・顔写真ファイル名（省略可）。サンプルの架空学生2名を削除し、実際の名簿に書き換えてからアップロードしてください。</p><form method='post' action='/admin/upload-students' enctype='multipart/form-data'><div class='row'><input type='file' name='file' accept='.xlsx,.csv' required></div><label><input style='width:auto' type='checkbox' name='replace' value='1' checked> このExcelを現在の在籍名簿として扱う（ファイルにない学生は非表示）</label><div class='row'><button class='primary' type='submit'>名簿を取り込む</button></div></form></div><div class='card'><h2>② 顔写真ZIPをアップロード</h2><p class='small'>JPG / PNG / WEBP。写真ファイル名を名簿と合わせます。</p><form method='post' action='/admin/upload-photos' enctype='multipart/form-data'><div class='row'><input type='file' name='file' accept='.zip' required></div><button class='primary' type='submit'>写真ZIPを取り込む</button></form></div></div><div class='card'><h2>在籍学生 {len(rows)}名</h2><div style='overflow:auto'><table><thead><tr><th>写真</th><th>学籍番号</th><th>氏名</th><th>クラス</th><th class='hide-sm'>写真ファイル</th></tr></thead><tbody>{''.join(trs)}</tbody></table></div></div></div>""")
 
 # ---- XLSX / CSV import ----
 def col_idx(ref):
@@ -583,7 +584,8 @@ def read_xlsx_rows(data):
                 shared.append(''.join(parts))
         wb=ET.fromstring(z.read('xl/workbook.xml')); sh=wb.find('a:sheets',ns)[0]; rid=sh.attrib['{%s}id'%ns['r']]
         relns={'p':'http://schemas.openxmlformats.org/package/2006/relationships'}; rel=ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
-        target={x.attrib['Id']:x.attrib['Target'] for x in rel.findall('p:Relationship',relns)}[rid]; target=('xl/'+target.lstrip('/')) if not target.startswith('xl/') else target
+        target={x.attrib['Id']:x.attrib['Target'] for x in rel.findall('p:Relationship',relns)}[rid]
+        target=target.lstrip('/') if target.startswith('/') else (target if target.startswith('xl/') else 'xl/'+target)
         root=ET.fromstring(z.read(target)); rows=[]
         for row in root.findall('.//a:sheetData/a:row',ns):
             vals={}
@@ -1058,6 +1060,15 @@ class Handler(BaseHTTPRequestHandler):
         if p=='/admin/students':
             if not self.require_teacher():return
             return self.send_html(admin_students())
+        if p=='/admin/students/sample.xlsx':
+            if not self.require_teacher():return
+            body=SAMPLE_XLSX_PATH.read_bytes()
+            self.send_response(200)
+            self.send_header('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            self.send_header('Content-Disposition','attachment; filename="students_sample.xlsx"')
+            self.send_header('Content-Length',str(len(body)))
+            self.send_header('Cache-Control','no-store')
+            self.end_headers();self.wfile.write(body);return
         if p=='/admin/reports':
             if not self.require_teacher():return
             return self.send_html(admin_reports('設定を保存しました。' if qs.get('saved')==['1'] else ''))
