@@ -1,1 +1,2 @@
 qrcode==8.2
+Pillow>=11,<14
