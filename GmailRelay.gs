@@ -1,5 +1,5 @@
 // Deploy as a web app: Execute as Me; access Anyone.
-// Script Properties: RELAY_TOKEN (32+ characters), REPORT_TO (comma-separated recipients).
+// Script Properties: RELAY_TOKEN (32+ characters), REPORT_TO (legacy fallback).
 function doPost(e) {
   var lock = LockService.getScriptLock();
   var locked = false;
@@ -10,23 +10,28 @@ function doPost(e) {
     // retain their existing token, recipients, subject checks and deduplication.
     if (data.kind === 'student_account') return sendStudentAccount_(data, props);
     var token = props.getProperty('RELAY_TOKEN');
-    var recipient = props.getProperty('REPORT_TO');
-    var recipients = (recipient || '').split(',').map(function(value) { return value.trim(); });
-    if (!token || token.length < 32 || !recipients.every(function(value) {
-      return /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(value);
-    })) {
+    if (!token || token.length < 32) return reply_({ok: false, error: 'config'});
+    if (data.token !== token) return reply_({ok: false, error: 'auth'});
+    var recipients = data.recipients === undefined
+      ? (props.getProperty('REPORT_TO') || '').split(',').map(function(value) { return value.trim(); })
+      : data.recipients;
+    if (!Array.isArray(recipients) || recipients.length < 1 || recipients.length > 30 ||
+        !recipients.every(function(value) {
+      return typeof value === 'string' && value.length <= 254 &&
+        /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(value);
+    }) || new Set(recipients.map(function(value) { return value.toLowerCase(); })).size !== recipients.length) {
       return reply_({ok: false, error: 'config'});
     }
-    if (data.token !== token) return reply_({ok: false, error: 'auth'});
     if (typeof data.body !== 'string' || data.body.length > 200000 ||
-        typeof data.subject !== 'string' || !/^【登校状況】\d{4}-\d{2}-\d{2} (?:09|10):00時点$/.test(data.subject) ||
+        typeof data.subject !== 'string' || !/^【登校状況】\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d時点$/.test(data.subject) ||
+        data.body.indexOf(data.subject) !== 0 ||
         !/^[a-f0-9]{64}$/.test(data.report_id)) {
       return reply_({ok: false, error: 'invalid'});
     }
     locked = lock.tryLock(1000);
     if (!locked) return reply_({ok: false, error: 'busy'});
     // Keep only the latest successful report id to avoid unbounded property storage.
-    var reportKey = data.subject.indexOf('10:00') >= 0 ? 'REPORT_10' : 'REPORT_09';
+    var reportKey = 'REPORT_' + data.subject.match(/ (\d{2}):(\d{2})時点$/).slice(1).join('');
     if (props.getProperty(reportKey) === data.report_id) {
       return reply_({ok: true, duplicate: true});
     }
